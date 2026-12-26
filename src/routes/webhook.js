@@ -13,7 +13,12 @@ import {
   getLastBookedService, getMostRecentAppointment,
   getCustomerName, upsertCustomer, getBusiness, getBusinessByPhone, getBusinessByWhatsAppPhoneNumberId,
   markNextPendingAppointmentConfirmedForCustomer,
+  getAppointmentsForBusinessOnDate, setBusinessDayClosed, clearBusinessDayException,
 } from '../services/appointment.service.js';
+import {
+  addToWaitlist, claimWaitlistSlot, hasNotifiedWaitlistEntry,
+  notifyWaitlistForCancelledAppointment,
+} from '../services/waitlist.service.js';
 import {
   extractBookingIntent, classifyMessage, extractConfirmation, answerConversational,
   extractRescheduleIntent, extractAvailabilityQuery,
@@ -187,6 +192,47 @@ async function resumeStep(state, temp, businessId) {
   }
 }
 
+// ─── Owner admin commands over WhatsApp ───────────────────────────────────────
+// Lets the business owner text their own bot number for a quick status check or
+// to block/unblock a day, instead of opening the dashboard.
+async function handleOwnerCommand(message, business, businessTZ) {
+  const msg = (message || '').trim();
+  const msgLower = msg.toLowerCase();
+
+  const bookingsMatch = msgLower.match(/^bookings?\s*(today|tomorrow)?$/);
+  if (bookingsMatch) {
+    const intent = await extractBookingIntent(bookingsMatch[1] || 'today', [], businessTZ);
+    const date = intent.date || new Date().toLocaleDateString('en-CA', { timeZone: businessTZ });
+    const appts = await getAppointmentsForBusinessOnDate(business.id, date, businessTZ);
+    if (!appts.length) return `No bookings on *${formatDate(date)}*.`;
+    const lines = appts.map((a) => {
+      const t = new Date(a.scheduled_at).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: businessTZ });
+      return `• *${t}* — ${a.customer_name || a.customer_phone}${a.service_name ? ` (${a.service_name})` : ''}${a.staff_name ? ` w/ ${a.staff_name}` : ''}`;
+    });
+    return `*${appts.length} booking${appts.length === 1 ? '' : 's'}* on *${formatDate(date)}*:\n\n${lines.join('\n')}`;
+  }
+
+  const blockMatch = msg.match(/^block\s+(.+)$/i);
+  if (blockMatch) {
+    const intent = await extractBookingIntent(blockMatch[1], [], businessTZ);
+    if (!intent.date) return `Couldn't figure out the date to block. Try "block tomorrow" or "block Friday".`;
+    await setBusinessDayClosed(business.id, intent.date, 'Blocked via WhatsApp owner command');
+    return `Done — *${formatDate(intent.date)}* is now blocked off. No new bookings will be accepted that day.\n\nReply *unblock ${blockMatch[1].trim()}* to undo.`;
+  }
+
+  const unblockMatch = msg.match(/^unblock\s+(.+)$/i);
+  if (unblockMatch) {
+    const intent = await extractBookingIntent(unblockMatch[1], [], businessTZ);
+    if (!intent.date) return `Couldn't figure out the date to unblock. Try "unblock tomorrow".`;
+    const removed = await clearBusinessDayException(business.id, intent.date);
+    return removed
+      ? `Done — *${formatDate(intent.date)}* is open again.`
+      : `*${formatDate(intent.date)}* wasn't blocked.`;
+  }
+
+  return `👋 Owner commands:\n\n• *bookings today* / *bookings tomorrow* — see today's/tomorrow's schedule\n• *block <date>* — close a day (e.g. "block Friday")\n• *unblock <date>* — reopen a blocked day`;
+}
+
 // ─── Keyword fast-paths ───────────────────────────────────────────────────────
 // Normalize for matching: trim and strip trailing ? . !
 function normForKeywords(msg) {
@@ -217,6 +263,8 @@ const KEYWORD_HELP = /^(help|hi|hello|start|menu|helo|hii|hey|sup|supp|yo)\s*[\?
 const KEYWORD_HELP_QUESTIONS = /^(what\s+(can\s+)?(you|u)\s+(can\s+)?do|how\s+(can\s+)?(you|u)\s+(can\s+)?help(\s+me)?|what\s+do\s+you\s+do|how\s+(you|u)\s+can\s+(help|assist)(\s+me)?)\s*[\?\.\!]*$/i;
 const KEYWORD_SERVICES = /^(services|service list|what services|what do you offer|what can i book)$/i;
 const KEYWORD_CANCEL_FLOW = /^(cancel|stop|quit|exit|nahi|nope|no thanks)$/i;
+const KEYWORD_WAITLIST = /^(waitlist|wait\s*list|notify\s*me)$/i;
+const KEYWORD_BOOK_CLAIM = /^(book|book\s*it|grab\s*it|i\s*want\s*it)$/i;
 
 // "My bookings" intent fallback: when LLM says "none", treat these as my_appointments
 // (1) Full phrase match for common phrasings
@@ -435,6 +483,16 @@ export async function handleMessage({
     businessType = business?.type  || null;
     const businessTZ   = business?.timezone || 'Asia/Kolkata';
 
+    // ── Owner WhatsApp admin commands (bookings/block/unblock) ───────────────
+    // The owner texts their own bot number from a separate phone registered in Settings.
+    const ownerPhone = business?.owner_whatsapp_phone
+      ? normalizePhone(business.owner_whatsapp_phone)
+      : null;
+    if (ownerPhone && ownerPhone === phone) {
+      reply = await handleOwnerCommand(messageForIntent, business, businessTZ);
+      return { reply, businessId };
+    }
+
     // Normalize message for keyword matching
     const msgNorm = normForKeywords(messageForIntent);
 
@@ -563,6 +621,43 @@ export async function handleMessage({
       return { reply, businessId };
     }
 
+    // ── WAITLIST fast-path — join the waitlist for the last "no slots" date ──
+    if (KEYWORD_WAITLIST.test(msgNorm)) {
+      if (temp?.lastNoSlotContext?.date && temp?.lastNoSlotContext?.staffId) {
+        const ctx = temp.lastNoSlotContext;
+        await addToWaitlist({
+          businessId, staffId: ctx.staffId, serviceId: ctx.serviceId || null,
+          customerPhone: phone, customerName: savedName, requestedDate: ctx.date,
+        });
+        reply = `You're on the waitlist for *${formatDate(ctx.date)}*! I'll message you the moment a slot opens up — just reply *BOOK* to grab it.`;
+      } else {
+        reply = `I don't have a date to add you to the waitlist for. Try asking for a date first, then reply *WAITLIST* once I say it's full.`;
+      }
+      return { reply, businessId };
+    }
+
+    // ── BOOK fast-path — claim a waitlist slot that just opened (first reply wins) ─
+    if (KEYWORD_BOOK_CLAIM.test(msgNorm) && (await hasNotifiedWaitlistEntry(phone, businessId))) {
+      const claimed = await claimWaitlistSlot(phone, businessId);
+      if (claimed) {
+        const apptDate = new Date(claimed.appointment.scheduled_at).toLocaleDateString('en-CA', { timeZone: businessTZ });
+        const apptTime = new Date(claimed.appointment.scheduled_at).toLocaleTimeString('en-GB', { timeZone: businessTZ, hour: '2-digit', minute: '2-digit', hour12: false });
+        reply = formatBookingConfirmed({
+          serviceName: claimed.serviceName,
+          staffName: claimed.staffName,
+          date: apptDate,
+          time: apptTime,
+          customerName: savedName,
+          appointmentId: claimed.appointment.id,
+          businessName,
+          businessType,
+        });
+      } else {
+        reply = `Sorry, that slot's already taken! I'll keep you on the list for the next opening.`;
+      }
+      return { reply, businessId };
+    }
+
     // ── CANCEL-FLOW fast-path (clears current booking flow, not an appointment) ─
     // Do not clear here while user is picking *which* appointment to cancel — "cancel" may be a reply.
     if (KEYWORD_CANCEL_FLOW.test(message) && state !== STATES.IDLE && state !== STATES.AWAITING_CANCEL_WHICH) {
@@ -581,6 +676,7 @@ export async function handleMessage({
         const chosen = temp.lastAppointmentsList[idx];
         if (chosen) {
           const cancelled = await cancelAppointment(chosen.id, phone);
+          if (cancelled) notifyWaitlistForCancelledAppointment(cancelled).catch((err) => console.error('[Waitlist] notify failed:', err.message));
           reply = cancelled
             ? formatCancellationConfirmed(chosen, businessType, businessTZ)
             : formatError('Could not cancel that appointment. It may have already been cancelled.');
@@ -972,7 +1068,11 @@ export async function handleMessage({
           staffNameForDate = temp.staffName || 'your staff member';
           allSlots = await getAvailableSlots(businessId, intent.date, staffIdForDate, duration);
           if (!allSlots.length) {
-            reply = `Sorry, *${staffNameForDate}* has no slots on *${formatDate(intent.date)}*.\n\nWhat other date works for you?`;
+            await updateSession(phone, businessId, STATES.AWAITING_DATE, {
+              ...temp,
+              lastNoSlotContext: { date: intent.date, staffId: staffIdForDate, serviceId: temp.serviceId || null },
+            });
+            reply = `Sorry, *${staffNameForDate}* has no slots on *${formatDate(intent.date)}*.\n\nWhat other date works for you? Or reply *WAITLIST* to get notified if a slot opens up.`;
             break;
           }
         } else {
@@ -1069,8 +1169,12 @@ export async function handleMessage({
         const allSlots = await getAvailableSlots(businessId, date, staffId, durationMinutes || 30);
 
         if (!allSlots.length) {
-          await updateSession(phone, businessId, STATES.AWAITING_DATE, { ...temp, displaySlots: null });
-          reply = `Sorry, no slots are available on *${formatDate(date)}*.\n\nWould you like to try a different date? Just tell me the date.`;
+          await updateSession(phone, businessId, STATES.AWAITING_DATE, {
+            ...temp,
+            displaySlots: null,
+            lastNoSlotContext: { date, staffId, serviceId: serviceId || null },
+          });
+          reply = `Sorry, no slots are available on *${formatDate(date)}*.\n\nWould you like to try a different date? Or reply *WAITLIST* to get notified if a slot opens up.`;
           nextState = STATES.AWAITING_DATE;
           lastStepDescriptionForNudge = `Asking them to pick another date because that day is full.`;
           break;
@@ -1410,6 +1514,7 @@ export async function handleMessage({
           break;
         }
         const cancelled = await cancelAppointment(chosen.id, phone);
+        if (cancelled) notifyWaitlistForCancelledAppointment(cancelled).catch((err) => console.error('[Waitlist] notify failed:', err.message));
         reply = cancelled
           ? formatCancellationConfirmed(chosen, businessType, businessTZ)
           : formatError('Could not cancel that appointment. It may have already been cancelled.');

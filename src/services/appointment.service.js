@@ -496,6 +496,23 @@ export async function getUpcomingAppointments(customerPhone, businessId) {
   return rows;
 }
 
+// ─── Get all confirmed appointments for a business on a given local date ─────
+// Used by owner WhatsApp admin commands ("bookings today/tomorrow").
+export async function getAppointmentsForBusinessOnDate(businessId, date, tz) {
+  const { rows } = await query(
+    `SELECT a.*, s.name AS service_name, st.name AS staff_name
+       FROM appointments a
+       LEFT JOIN services s  ON a.service_id = s.id
+       LEFT JOIN staff    st ON a.staff_id   = st.id
+      WHERE a.business_id = $1
+        AND DATE(a.scheduled_at AT TIME ZONE $3) = $2
+        AND a.status = 'confirmed'
+      ORDER BY a.scheduled_at ASC`,
+    [businessId, date, tz],
+  );
+  return rows;
+}
+
 // ─── Get most recent confirmed appointment for a customer ─────────────────────
 // Used for "book again / same as last / repeat booking" flows (prefill service + staff).
 export async function getMostRecentAppointment(customerPhone, businessId) {
@@ -927,5 +944,59 @@ export async function autoCancelExpiredUnconfirmedAppointments() {
       reason: "unconfirmed_before_deadline",
     });
   }
+  return rows;
+}
+
+// ─── Block / unblock a whole day (owner WhatsApp "block <date>" command) ──────
+export async function setBusinessDayClosed(businessId, date, note = null) {
+  await query(
+    `INSERT INTO business_calendar_exceptions (business_id, exception_date, closed, note)
+     VALUES ($1, $2::date, TRUE, $3)
+     ON CONFLICT (business_id, exception_date)
+       DO UPDATE SET closed = TRUE, open_start = NULL, open_end = NULL, note = EXCLUDED.note`,
+    [businessId, date, note],
+  );
+}
+
+export async function clearBusinessDayException(businessId, date) {
+  const { rowCount } = await query(
+    `DELETE FROM business_calendar_exceptions WHERE business_id = $1 AND exception_date = $2::date`,
+    [businessId, date],
+  );
+  return rowCount > 0;
+}
+
+// ─── Staff "running late" delay (leave-now alerts) ────────────────────────────
+export async function setStaffDelay(staffId, businessId, minutes) {
+  const { rows } = await query(
+    `UPDATE staff SET delay_minutes = $3, delay_set_at = NOW()
+     WHERE id = $1 AND business_id = $2
+     RETURNING *`,
+    [staffId, businessId, minutes],
+  );
+  return rows[0] || null;
+}
+
+export async function clearStaffDelay(staffId, businessId) {
+  await query(
+    `UPDATE staff SET delay_minutes = 0, delay_set_at = NULL WHERE id = $1 AND business_id = $2`,
+    [staffId, businessId],
+  );
+}
+
+// ─── Remaining confirmed appointments for a staff member, later today ────────
+// Used to notify patients still waiting when their staff member runs late.
+export async function getRemainingAppointmentsTodayForStaff(staffId, businessId, tz) {
+  const todayStr = new Date().toLocaleDateString("en-CA", { timeZone: tz });
+  const { rows } = await query(
+    `SELECT a.* FROM appointments a
+      WHERE a.staff_id = $1
+        AND a.business_id = $2
+        AND a.status = 'confirmed'
+        AND DATE(a.scheduled_at AT TIME ZONE $4) = $3
+        AND a.scheduled_at > NOW()
+      ORDER BY a.scheduled_at ASC`,
+    [staffId, businessId, todayStr, tz],
+  );
   return rows;
 }

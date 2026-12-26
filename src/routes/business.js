@@ -19,7 +19,16 @@ import {
   getTodaysAppointments,
   getUpcomingAppointments,
   rescheduleAppointmentById,
+  setStaffDelay,
+  clearStaffDelay,
+  getRemainingAppointmentsTodayForStaff,
 } from '../services/appointment.service.js';
+import {
+  getActiveWaitlist,
+  removeFromWaitlist,
+  notifyWaitlistForCancelledAppointment,
+} from '../services/waitlist.service.js';
+import { sendWhatsAppText } from '../services/whatsapp.service.js';
 import {
   createCampaign,
   getCampaignFailures,
@@ -642,15 +651,19 @@ router.get('/audit-logs', async (req, res) => {
 
 // ─── PUT /api/business ────────────────────────────────────────────────────────
 router.put('/', async (req, res) => {
-  const { name, phone, timezone } = req.body;
+  const { name, phone, timezone, ownerWhatsappPhone } = req.body;
+  const normalizedOwnerPhone = typeof ownerWhatsappPhone === 'string'
+    ? ownerWhatsappPhone.replace(/^whatsapp:/i, '').trim()
+    : ownerWhatsappPhone;
   try {
     const { rows } = await query(
       `UPDATE businesses SET
-         name      = COALESCE($1, name),
-         phone     = COALESCE($2, phone),
-         timezone  = COALESCE($3, timezone)
+         name                 = COALESCE($1, name),
+         phone                = COALESCE($2, phone),
+         timezone             = COALESCE($3, timezone),
+         owner_whatsapp_phone = COALESCE($5, owner_whatsapp_phone)
        WHERE id = $4 RETURNING *`,
-      [name, phone, timezone, req.owner.businessId]
+      [name, phone, timezone, req.owner.businessId, normalizedOwnerPhone]
     );
     res.json({ business: rows[0] });
   } catch (err) {
@@ -1007,6 +1020,71 @@ router.delete('/staff/:id', async (req, res) => {
   res.json({ ok: true });
 });
 
+// ─── PUT /api/business/staff/:id/delay — "running late" leave-now alerts ────
+router.put('/staff/:id/delay', async (req, res) => {
+  const staffId = parseInt(req.params.id, 10);
+  const minutes = parseInt(req.body?.minutes, 10);
+  if (Number.isNaN(staffId) || Number.isNaN(minutes) || minutes < 0) {
+    return res.status(400).json({ error: 'Invalid staff id or minutes' });
+  }
+
+  try {
+    if (minutes === 0) {
+      await clearStaffDelay(staffId, req.owner.businessId);
+      return res.json({ ok: true, delayMinutes: 0 });
+    }
+    const staff = await setStaffDelay(staffId, req.owner.businessId, minutes);
+    if (!staff) return res.status(404).json({ error: 'Staff not found' });
+
+    const business = await getBusiness(req.owner.businessId);
+    const tz = business?.timezone || 'Asia/Kolkata';
+    const upcoming = await getRemainingAppointmentsTodayForStaff(staffId, req.owner.businessId, tz);
+    let notified = 0;
+    for (const appt of upcoming) {
+      const newTime = new Date(new Date(appt.scheduled_at).getTime() + minutes * 60000)
+        .toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: true, timeZone: tz });
+      try {
+        await sendWhatsAppText(
+          appt.customer_phone,
+          `Heads up — *${staff.name}* at *${business?.name || 'our business'}* is running about *${minutes} min* late today.\n\nYour appointment is now expected around *${newTime}*. No need to leave home just yet!`,
+          req.owner.businessId,
+        );
+        notified += 1;
+      } catch (err) {
+        console.error('[Delay Alert] Failed to notify', appt.customer_phone, err.message);
+      }
+    }
+    return res.json({ ok: true, delayMinutes: minutes, notified });
+  } catch (err) {
+    console.error('[Staff Delay] Error:', err);
+    return res.status(500).json({ error: 'Failed to set delay' });
+  }
+});
+
+// ─── Waitlist (auto-fill on cancellation) ────────────────────────────────────
+router.get('/waitlist', async (req, res) => {
+  try {
+    const waitlist = await getActiveWaitlist(req.owner.businessId);
+    res.json({ waitlist });
+  } catch (err) {
+    console.error('[Waitlist] List error:', err);
+    res.status(500).json({ error: 'Failed to load waitlist' });
+  }
+});
+
+router.delete('/waitlist/:id', async (req, res) => {
+  const id = parseInt(req.params.id, 10);
+  if (Number.isNaN(id)) return res.status(400).json({ error: 'Invalid waitlist id' });
+  try {
+    const removed = await removeFromWaitlist(id, req.owner.businessId);
+    if (!removed) return res.status(404).json({ error: 'Waitlist entry not found' });
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[Waitlist] Remove error:', err);
+    res.status(500).json({ error: 'Failed to remove waitlist entry' });
+  }
+});
+
 // ─── GET /api/business/hours ──────────────────────────────────────────────────
 router.get('/hours', async (req, res) => {
   const { rows } = await query(
@@ -1315,6 +1393,9 @@ router.post('/appointments/:id/cancel', async (req, res) => {
     if (!appointment) {
       return res.status(404).json({ error: 'Appointment not found or cannot be cancelled' });
     }
+    notifyWaitlistForCancelledAppointment(appointment).catch((err) =>
+      console.error('[Waitlist] notify-on-cancel failed:', err.message),
+    );
     return res.json({ appointment });
   } catch (err) {
     console.error('[Appointment Cancel] Error:', err);
